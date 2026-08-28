@@ -1,0 +1,15 @@
+[package]
+name = "payzum"
+version = "0.0.1"
+edition = "2021"
+rust-version = "1.70"
+description = "Official Rust SDK for the Payzum crypto payment API — accept stablecoin and crypto payments, verify IPN webhooks."
+license = "MIT"
+homepage = "https://merchant.payzum.com"
+documentation = "https://merchant.payzum.com/docs"
+repository = "https://github.com/payzumhq/payzum-rust"
+readme = "README.md"
+keywords = ["payzum", "payments", "crypto", "stablecoin", "payment-gateway"]
+categories = ["api-bindings", "web-programming"]
+
+[dependencies]
