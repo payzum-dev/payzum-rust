@@ -1,76 +1,89 @@
-# payzum (Rust)
+# payzum — official Rust SDK
 
-Official SDK for [Payzum](https://payzum.com) — accept stablecoin and crypto
-payments, and verify IPN webhooks.
+Accept crypto and stablecoin payments (USDC/USDT, multi-chain) with
+[Payzum](https://merchant.payzum.com). Non-custodial — funds settle to your own
+wallet.
+
+- **Money never touches an `f64`.** `serde_json`'s `arbitrary_precision`
+  keeps every digit of every JSON number in both directions:
+  `0.123456789012345678` round-trips verbatim.
+- **Webhook verification you cannot get wrong.** The `Verifier` owns the fixed
+  signature headers for the three webhook families (they are *not*
+  interchangeable), verifies over the RAW bytes in constant time, and enforces
+  a 10-minute replay window on the signed timestamp.
+- **A retry policy that will not double-charge.** Invoice creation is never
+  retried without an `Idempotency-Key`; with one, the first retry still waits
+  out the API's ~60 s idempotency consistency window.
+- Small dependency surface: `serde_json`, `hmac`, `sha2`, `ureq` (blocking).
+  The `Transport` trait lets you swap the HTTP stack or test without sockets.
 
 ```toml
 [dependencies]
-payzum = "0.0.1"
+payzum = "0.1"
 ```
 
-> ## ⚠️ This is a `0.0.1` placeholder
->
-> It reserves the package name. **It contains no client yet.** A half-working
-> payment client is worse than none, so this release deliberately ships only a
-> version constant and the base URLs.
->
-> Until v1 lands, integrate against the [REST API](https://merchant.payzum.com/docs)
-> directly. If you do, read the webhook section below first — it is where
-> integrations most often go wrong.
+## Create an invoice
 
-## What v1 will contain
+```rust,no_run
+use payzum::{CreatePaymentParams, Payzum};
 
-- **Payments:** create, read (by payment id *or* your own `order_id`) and list
-  invoices.
-- **Buyer status:** the public, unauthenticated invoice status endpoint.
-- **Rates:** `estimate` and `min-amount`, so you can reject an under-minimum
-  amount before creating an invoice instead of getting `AMOUNT_BELOW_MINIMUM`.
-- **Currencies:** the detailed catalogue, which tells you the chain of each
-  asset — the flat list cannot, since `eth` appears once per chain.
-- **Webhooks:** three separate verifiers, one per signature scheme, each with
-  its header and algorithm fixed internally.
-- **Typed errors:** all 16 API error codes, each classified as retryable or not.
-- **Decimal-safe amounts:** no `float` ever crosses the public boundary.
+let payzum = Payzum::new("your-api-key")?;        // Payzum::sandbox(...) for staging
 
-Mass payouts (UTXO and EVM) are planned for v1.1.
+let invoice = payzum.payments().create(
+    "49.99",                                      // a decimal string — never a float
+    "usd",
+    "all",                                        // the buyer picks the coin on the hosted checkout
+    CreatePaymentParams {
+        order_id: Some("ORDER-12345"),
+        ipn_callback_url: Some("https://your-shop.example/payzum/ipn"),
+        idempotency_key: Some("ORDER-12345"),     // makes a transport retry safe
+        ..Default::default()
+    },
+)?;
+let checkout_url = invoice["invoice_url"].as_str().unwrap_or_default();
+# Ok::<(), payzum::PayzumError>(())
+```
 
+`pay_currency = "all"` defers the coin choice to the buyer, limited to the
+allowlist configured in your Payzum dashboard (Merchants → Settings → Accepted
+tokens) and enforced server-side.
 
-> Rust is scheduled after PHP, TypeScript and Python, and is tied to the x402
-> agent-payments work rather than to shopping carts.
+## Verify an IPN
 
-## The webhook trap, if you are integrating by hand today
+```rust,no_run
+use payzum::{PaymentStatus, Verifier};
 
-Payzum sends **three** kinds of signed webhook and none of them is
-interchangeable:
+# let (raw_body, headers, secret): (&[u8], Vec<(String, String)>, &str) = unimplemented!();
+let verifier = Verifier::new(secret)?;
+let payload = verifier.verify_payment_ipn(raw_body, &headers, None)?;   // RAW bytes!
 
-| Webhook | Algorithm | Header |
-|---|---|---|
-| Payment IPN (default) | HMAC-SHA-512 | `x-nowpayments-sig` |
-| Payment IPN, CoinPayments-mode merchants | HMAC-SHA-512 over a form-encoded body | `HMAC` |
-| Mass payout | HMAC-SHA-256 | `X-Payzum-Signature` |
+let status = PaymentStatus::from_merchant(
+    payload["payment_status"].as_str().unwrap_or_default(),
+)?;
+if status.is_paid() {                             // finished — covers overpayment too
+    // fulfil the order
+}
+# Ok::<(), payzum::PayzumError>(())
+```
 
-The payment IPN header is named after Payzum's NowPayments-compatible dialect,
-which lets an existing NowPayments integration point at Payzum without code
-changes. Using `X-Payzum-Signature` for a payment IPN is the single most common
-bug with this API — the signature never verifies, deliveries get a 401, and
-orders are silently never fulfilled.
+The verifier reads the fixed `x-nowpayments-sig` header itself
+(case-insensitively, CGI `HTTP_` form included). Deduplicate deliveries on
+`verifier.event_id(&headers)` — retries reuse it.
 
-Always verify against the **raw request bytes, before parsing the JSON**, and
-compare in constant time. Header lookup is case-insensitive.
+## The status vocabulary
 
-## Requirements
+The merchant surface emits exactly five statuses: `waiting`,
+`partially_paid`, `finished`, `expired`, `failed`. `PaymentStatus` models
+those and errors on anything else — a sixth value would be a contract change
+that should break loudly, not be guessed at. `from_buyer()` maps the buyer
+surface's six values onto the same enum.
 
-Rust 1.70 or newer.
+## Testing
 
-## Links
+The suite runs the shared webhook-signature corpus every Payzum SDK verifies:
 
-- Documentation: <https://merchant.payzum.com/docs>
-- Machine-readable reference for AI agents: <https://merchant.payzum.com/llms.txt>
-- Sandbox: <https://staging.payzum.com>
+```
+cargo test
+```
 
-Note that `api.payzum.com` does **not** serve the API. Use
-`merchant.payzum.com`.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+Docs: <https://merchant.payzum.com/docs> · llms: <https://merchant.payzum.com/llms.txt>
