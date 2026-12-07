@@ -60,7 +60,13 @@ if status.is_paid() {
 ```
 
 Deliveries can arrive more than once — deduplicate on
-`verifier.event_id(&headers)` if a repeat must be a no-op on your side.
+`event_id_from_payload(&payload)` if a repeat must be a no-op on your side. It
+reads the id from **inside the signed body** (`event_id`, `eventId` or
+`ipn_id`). The `x-payzum-event-id` header is *not* covered by the signature, so
+it is a hint at best: a captured body could be replayed with a fresh header
+value. `verify_payment_ipn` and `verify_mass_payout` therefore reject a
+delivery whose header disagrees with the signed id (no header is fine).
+CoinPayments deliveries carry no such header: dedupe on the signed `ipn_id`.
 
 ## Statuses
 

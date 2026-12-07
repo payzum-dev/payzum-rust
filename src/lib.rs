@@ -58,7 +58,7 @@ pub use json::{decode_object, exact_number, is_positive_decimal};
 pub use resources::{CreatePaymentParams, Currencies, Invoices, Payments, Rates};
 pub use status::{PaymentStatus, PAYMENT_STATUSES};
 pub use transport::{Transport, TransportResponse, UreqTransport};
-pub use webhooks::{ipn_event_type_from_str, Verifier, IPN_EVENT_TYPES};
+pub use webhooks::{event_id_from_payload, ipn_event_type_from_str, Verifier, IPN_EVENT_TYPES};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

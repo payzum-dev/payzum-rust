@@ -7,9 +7,9 @@ use std::sync::Mutex;
 use serde_json::{json, Map, Value};
 
 use payzum::{
-    exact_number, ipn_event_type_from_str, ApiError, Client, Config, CreatePaymentParams,
-    ErrorCode, PaymentStatus, Payzum, PayzumError, SignatureReason, Transport, TransportResponse,
-    Verifier, CONSISTENCY_WINDOW_SECONDS, ERROR_CODES, IPN_EVENT_TYPES,
+    event_id_from_payload, exact_number, ipn_event_type_from_str, ApiError, Client, Config,
+    CreatePaymentParams, ErrorCode, PaymentStatus, Payzum, PayzumError, SignatureReason, Transport,
+    TransportResponse, Verifier, CONSISTENCY_WINDOW_SECONDS, ERROR_CODES, IPN_EVENT_TYPES,
 };
 
 const NOW: i64 = 1_788_000_000;
@@ -237,10 +237,98 @@ fn header_lookup_variants() {
         );
     }
 
+    #[allow(deprecated)] // The header accessor stays testable while it is deprecated.
+    {
+        assert_eq!(
+            verifier.event_id(&[("X-Payzum-Event-Id", "pzie_abc")]),
+            Some("pzie_abc".to_string())
+        );
+    }
+}
+
+#[test]
+fn event_id_from_payload_reads_the_signed_id() {
+    let pick = |body: &str| event_id_from_payload(&payzum::decode_object(body).unwrap());
+
+    assert_eq!(pick(r#"{"event_id":"pzie_a"}"#), Some("pzie_a".to_string()));
+    assert_eq!(pick(r#"{"eventId":"pzwe_b"}"#), Some("pzwe_b".to_string()));
+    assert_eq!(pick(r#"{"ipn_id":"cp_c"}"#), Some("cp_c".to_string()));
+
+    // Non-strings and empty values are ignored, never coerced.
+    assert_eq!(pick(r#"{"event_id":42}"#), None);
+    assert_eq!(pick(r#"{"event_id":""}"#), None);
+    assert_eq!(pick(r#"{"event_id":null}"#), None);
+    assert_eq!(pick("{}"), None);
+
+    // An empty name falls through to the next one.
     assert_eq!(
-        verifier.event_id(&[("X-Payzum-Event-Id", "pzie_abc")]),
-        Some("pzie_abc".to_string())
+        pick(r#"{"event_id":"","eventId":"pzwe_d"}"#),
+        Some("pzwe_d".to_string())
     );
+}
+
+#[test]
+fn signed_event_id_wins_over_the_unsigned_header() {
+    let doc = corpus();
+    let verifier = corpus_verifier(&doc);
+
+    for (scheme, sig_header) in [
+        ("payment_ipn", "x-nowpayments-sig"),
+        ("mass_payout", "X-Payzum-Signature"),
+    ] {
+        let case = &doc["schemes"][scheme]["cases"][0];
+        let text = case["body"].as_str().unwrap();
+        let signature = case["signature"].as_str().unwrap();
+
+        // The corpus names the field that carries the id the gateway signs.
+        let field = doc["schemes"][scheme]["dedup_field"].as_str().unwrap();
+        let signed_payload = payzum::decode_object(text).unwrap();
+        let signed_id = signed_payload[field].as_str().unwrap();
+        assert_eq!(
+            event_id_from_payload(&signed_payload).as_deref(),
+            Some(signed_id),
+            "{scheme}: the signed id is readable from {field}"
+        );
+
+        let body = text.as_bytes();
+        let verify = |headers: &[(&str, &str)]| match scheme {
+            "payment_ipn" => verifier.verify_payment_ipn(body, headers, Some(NOW)).ok(),
+            _ => verifier.verify_mass_payout(body, headers, Some(NOW)).ok(),
+        };
+
+        // A header that agrees with the signed id is fine, and the payload
+        // helper hands back the signed value.
+        let agreeing = verify(&[(sig_header, signature), ("X-Payzum-Event-Id", signed_id)])
+            .unwrap_or_else(|| panic!("{scheme}: a matching header must verify"));
+        assert_eq!(
+            event_id_from_payload(&agreeing).as_deref(),
+            Some(signed_id),
+            "{scheme}"
+        );
+
+        // An absent or empty header is fine too — the signed id is what counts.
+        assert!(verify(&[(sig_header, signature)]).is_some(), "{scheme}");
+        assert!(
+            verify(&[(sig_header, signature), ("X-Payzum-Event-Id", "")]).is_some(),
+            "{scheme}"
+        );
+
+        // A header that disagrees was never signed: reject, do not dedupe on it.
+        let forged = [
+            (sig_header, signature),
+            ("X-Payzum-Event-Id", "pzie_forged"),
+        ];
+        let outcome = match scheme {
+            "payment_ipn" => verifier.verify_payment_ipn(body, &forged, Some(NOW)),
+            _ => verifier.verify_mass_payout(body, &forged, Some(NOW)),
+        };
+        match outcome {
+            Err(PayzumError::Signature { reason, .. }) => {
+                assert_eq!(reason, SignatureReason::BadSignature, "{scheme}")
+            }
+            other => panic!("{scheme}: expected BadSignature, got {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -278,6 +366,13 @@ fn exact_number_validation() {
     assert!(exact_number("-1").is_err());
     assert!(exact_number("abc").is_err());
     assert!(exact_number("1.").is_err());
+    // Leading zeros are not valid JSON; they must never reach the wire.
+    assert!(exact_number("007").is_err());
+    // Digits survive verbatim, trailing zeros included.
+    assert_eq!(
+        serde_json::to_string(&exact_number("0.1000000000000000000001").unwrap()).unwrap(),
+        "0.1000000000000000000001"
+    );
 }
 
 // ---------------------------------------------------------------- statuses

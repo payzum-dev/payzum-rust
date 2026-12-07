@@ -47,12 +47,14 @@ pub fn exact_number(text: &str) -> Result<Value, PayzumError> {
             "\"{text}\" is not a positive decimal amount."
         )));
     }
-    // from_string_unchecked skips serde_json's own validation;
-    // is_positive_decimal above is the validation, so the value placed on the
-    // wire is exactly `text`.
-    Ok(Value::Number(Number::from_string_unchecked(
-        text.to_string(),
-    )))
+    // With arbitrary_precision, parsing keeps the digits verbatim. It also
+    // rejects what JSON forbids but the check above allows (leading zeros such
+    // as "007"), so the wire never carries an invalid number.
+    text.parse::<Number>().map(Value::Number).map_err(|_| {
+        PayzumError::Validation(format!(
+            "\"{text}\" is not a valid JSON number (leading zeros are not allowed)."
+        ))
+    })
 }
 
 /// `^\d+(\.\d+)?$` and > 0, without regex.

@@ -21,20 +21,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .payments()
         .create("6.44", "usd", "all", params("rustsdk-smoke-1"))?;
     println!("create: {} {}", a["payment_id"], a["payment_status"]);
-    println!("replay idempotente: {}", a["payment_id"] == b["payment_id"]);
+    println!("idempotent replay: {}", a["payment_id"] == b["payment_id"]);
 
     let got = payzum.payments().get(a["payment_id"].as_str().unwrap())?;
     println!("get: {}", got["payment_id"] == a["payment_id"]);
 
-    // pago woo de 4 USDC, importes exactos:
+    // A real 4 USDC WooCommerce payment, to check the amounts come back exact:
     let woo = payzum.payments().get("pzi_jzn5uah50yqhdq8wpfhpadj1")?;
     println!(
-        "pago woo: {} actually_paid={}",
+        "woo payment: {} actually_paid={}",
         woo["payment_status"], woo["actually_paid"]
     );
 
-    // IPN redondo firmado localmente:
-    let secret = "sec_prueba_local_123";
+    // IPN round trip, signed locally:
+    let secret = "sec_local_test_123";
     let body = format!(
         "{{\"order_id\":\"x\",\"payment_status\":\"finished\",\"event_at\":{}}}",
         std::time::SystemTime::now()
@@ -55,6 +55,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &[("HTTP_X_NOWPAYMENTS_SIG", sig.as_str())],
         None,
     )?;
-    println!("verify ipn (CGI + hex mayus): {}", data["payment_status"]);
+    println!(
+        "verify ipn (CGI + uppercase hex): {}",
+        data["payment_status"]
+    );
     Ok(())
 }

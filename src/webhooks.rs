@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hmac::{Hmac, Mac};
 use serde_json::{Map, Value};
 use sha2::{Sha256, Sha512};
+use subtle::ConstantTimeEq;
 
 use crate::errors::{PayzumError, SignatureReason};
 use crate::json::decode_object;
@@ -42,6 +43,28 @@ pub const IPN_EVENT_TYPES: [&str; 5] = [
 /// Narrow a wire value to a known IPN event type, or `None` for future ones.
 pub fn ipn_event_type_from_str(value: &str) -> Option<&'static str> {
     IPN_EVENT_TYPES.iter().find(|t| **t == value).copied()
+}
+
+/// The field names the three families use for the id signed inside the body:
+/// the payment IPN signs `event_id`, a mass payout signs `eventId`, and a
+/// CoinPayments IPN signs `ipn_id`.
+const DEDUP_FIELDS: [&str; 3] = ["event_id", "eventId", "ipn_id"];
+
+/// The deduplication id carried INSIDE the signed body.
+///
+/// Deduplicate on this, not on the `x-payzum-event-id` header: the header is
+/// not covered by the HMAC, so a captured delivery could be replayed with a
+/// fresh id. Retries reuse this value, so a second delivery with the same id
+/// must be a no-op rather than a second fulfilment — and because it sits inside
+/// the signed body, an attacker cannot mint a new one from a captured delivery.
+///
+/// Non-string and empty values are ignored, so `{"event_id": 42}` yields
+/// `None`; an empty `event_id` falls through to the next field name.
+pub fn event_id_from_payload(payload: &Map<String, Value>) -> Option<String> {
+    DEDUP_FIELDS.iter().find_map(|key| match payload.get(*key) {
+        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+        _ => None,
+    })
 }
 
 const HEADER_PAYMENT_IPN: &str = "x-nowpayments-sig";
@@ -100,6 +123,7 @@ impl Verifier {
 
         let payload = decode_signed_body(raw_body)?;
         self.assert_fresh(payload.get("event_at"), now_epoch_seconds)?;
+        assert_event_id_header(headers, &payload, "event_id")?;
 
         Ok(payload)
     }
@@ -115,6 +139,7 @@ impl Verifier {
 
         let payload = decode_signed_body(raw_body)?;
         self.assert_fresh(payload.get("eventAt"), now_epoch_seconds)?;
+        assert_event_id_header(headers, &payload, "eventId")?;
 
         Ok(payload)
     }
@@ -139,11 +164,15 @@ impl Verifier {
         Ok(parse_form(text))
     }
 
-    /// The id to deduplicate on, if the delivery carries one.
+    /// The `x-payzum-event-id` header, if the delivery carries one.
     ///
-    /// Retries reuse it, so a second delivery with the same id must be a
-    /// no-op rather than a second fulfilment. CoinPayments deliveries have no
-    /// such header — use the `ipn_id` field from the body instead.
+    /// The header is NOT covered by the signature, so it is not a safe
+    /// deduplication key on its own: a captured body could be replayed with a
+    /// fresh id inside the replay window. Use [`event_id_from_payload`] on the
+    /// verified payload instead — [`Verifier::verify_payment_ipn`] and
+    /// [`Verifier::verify_mass_payout`] already reject a header that disagrees
+    /// with the signed id.
+    #[deprecated(note = "deduplicate on event_id_from_payload(); the header is not signed")]
     pub fn event_id<K: AsRef<str>, V: AsRef<str>>(&self, headers: &[(K, V)]) -> Option<String> {
         header_lookup(headers, HEADER_EVENT_ID)
     }
@@ -259,6 +288,43 @@ fn decode_signed_body(raw_body: &[u8]) -> Result<Map<String, Value>, PayzumError
             format!("Body is not a JSON object: {e}"),
         )
     })
+}
+
+/// Reject a delivery whose unsigned event-id header disagrees with the id
+/// signed inside the body.
+///
+/// The header is only a hint. If it disagrees, this is not the delivery that
+/// was signed, and deduplicating on the header would let a captured body be
+/// replayed with a fresh id inside the replay window. An absent or empty header
+/// is fine: the signed id is still authoritative.
+fn assert_event_id_header<K: AsRef<str>, V: AsRef<str>>(
+    headers: &[(K, V)],
+    payload: &Map<String, Value>,
+    field: &str,
+) -> Result<(), PayzumError> {
+    let header_id = header_lookup(headers, HEADER_EVENT_ID).unwrap_or_default();
+    if header_id.is_empty() {
+        return Ok(());
+    }
+
+    let signed_id = match payload.get(field) {
+        Some(Value::String(id)) if !id.is_empty() => id.as_str(),
+        _ => "",
+    };
+
+    // Constant-time, exactly as the signature compare is: a byte-wise early
+    // exit would leak the signed id to anyone who can time a delivery.
+    let matches =
+        !signed_id.is_empty() && signed_id.as_bytes().ct_eq(header_id.as_bytes()).unwrap_u8() == 1;
+
+    if matches {
+        return Ok(());
+    }
+
+    Err(signature_error(
+        SignatureReason::BadSignature,
+        format!("x-payzum-event-id does not match the signed {field}."),
+    ))
 }
 
 /// Case-insensitive header lookup, per RFC 9110.

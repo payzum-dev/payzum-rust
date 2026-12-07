@@ -1,0 +1,55 @@
+# payzum (Rust SDK)
+
+> Official Rust SDK for Payzum, a multi-chain crypto payment processor. Create
+> invoices, read buyer status with exact decimals, and verify the three
+> families of signed webhooks — with the signature header names fixed internally
+> so they cannot be misconfigured.
+
+Install: `cargo add payzum` (Rust ≥ 1.75; the only dependencies are
+`serde_json`, `hmac`, `sha2`, `subtle` and `ureq`).
+
+## Start here
+- Quickstart and webhook handler examples: README.md in this repository
+- Full platform reference for agents (REST, webhooks, payouts, x402):
+  https://merchant.payzum.com/llms-full.txt — SDK quickstarts are its §0
+- API docs for humans: https://merchant.payzum.com/docs
+
+## What the SDK guarantees
+- Webhook verification: `Verifier::verify_payment_ipn` (HMAC-SHA-512,
+  `x-nowpayments-sig`), `Verifier::verify_coinpayments_ipn` (HMAC-SHA-512,
+  `HMAC`, form-encoded), `Verifier::verify_mass_payout` (HMAC-SHA-256,
+  `X-Payzum-Signature`). Constant-time compare, raw-bytes verification,
+  10-minute replay window where the payload carries a timestamp. Do NOT swap
+  headers between families.
+- Deduplicate on the signed id inside the body via
+  `event_id_from_payload(&payload)`, which reads `event_id` / `eventId` /
+  `ipn_id`. The `x-payzum-event-id` header is NOT signed, so it is a hint only;
+  `verify_payment_ipn` and `verify_mass_payout` reject a delivery whose header
+  disagrees with the signed id, with `SignatureReason::BadSignature`.
+  `Verifier::event_id` still reads the header but is deprecated.
+- Amounts never touch a float: responses keep every number as exact text
+  (`serde_json` `arbitrary_precision`); outbound amounts keep every digit you
+  supplied and `price_amount` goes out as a JSON number.
+- `payments().create(...)` is never auto-retried without an `idempotency_key`;
+  with one, the retry waits out the API's ~60s idempotency consistency window
+  (`CONSISTENCY_WINDOW_SECONDS`).
+- All 16 API error codes typed on `PayzumError::Api(ApiError { error_code, .. })`;
+  only RATE_LIMIT_EXCEEDED, INTERNAL_ERROR and RATE_PROVIDER_DOWN are retried.
+  `QUOTA_EXCEEDED` arrives as a 429 and is not retried.
+- Canonical `PaymentStatus`: `waiting | partially_paid | finished | expired |
+  failed`, with `from_merchant` / `from_buyer` mappers, plus `is_paid` and
+  `is_terminal`.
+- The five IPN event types are in `IPN_EVENT_TYPES` (or
+  `ipn_event_type_from_str`), including the security-relevant
+  `wrong_token_received` and `suspicious_token_received`.
+
+## Environments
+- Production: `https://merchant.payzum.com` (note: `api.payzum.com` does NOT
+  serve the API)
+- Sandbox: `https://staging.payzum.com` — `Payzum::sandbox(api_key)`
+
+## Siblings
+- PHP SDK (the reference implementation): https://github.com/payzum-dev/payzum-php
+- Node.js/TypeScript SDK: https://github.com/payzum-dev/payzum-node (`payzum` on npm)
+- Shared OpenAPI contract and signature-vector corpus:
+  https://github.com/payzum-dev/payzum-openapi
